@@ -289,9 +289,9 @@ def chat(req: ChatRequest):
     api_key = os.getenv("GROQ_API_KEY")
 
     model_name = os.getenv(
-        "GROQ_MODEL",
-        "llama-3.3-70b-versatile"
-    ).strip()
+    "GROQ_MODEL",
+    "openai/gpt-oss-120b"
+).strip()
 
     if not api_key:
         raise HTTPException(
