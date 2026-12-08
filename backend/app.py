@@ -5,9 +5,15 @@ import os
 from pathlib import Path
 from typing import Literal, Optional
 
-# Configuration avant le chargement de TensorFlow
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
 os.environ.setdefault("GRADIO_SSR_MODE", "false")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+
+# Importer spaces avant TensorFlow
+import spaces
 
 import httpx
 import numpy as np
@@ -22,10 +28,6 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
 
-# ============================================================
-# 1. CONFIGURATION
-# ============================================================
-
 BASE = Path(__file__).resolve().parent
 
 load_dotenv(BASE / ".env")
@@ -39,9 +41,12 @@ PORT = int(
     or "7860"
 )
 
+# ============================================================
+# 2. CHARGEMENT DU MODELE
+# ============================================================
+
 print("Chargement du modèle TensorFlow...", flush=True)
 
-# Charger le modèle uniquement pour la prédiction
 model = tf.keras.models.load_model(
     BASE / "final_model.keras",
     compile=False
@@ -55,7 +60,7 @@ print(f"Modèle chargé : {len(class_names)} classes", flush=True)
 
 
 # ============================================================
-# 2. APPLICATION FASTAPI
+# 3. APPLICATION FASTAPI
 # ============================================================
 
 app = FastAPI(
@@ -82,7 +87,7 @@ app.add_middleware(
 
 
 # ============================================================
-# 3. FONCTIONS UTILITAIRES
+# 4. FONCTIONS UTILITAIRES
 # ============================================================
 
 def parse_class(name: str):
@@ -100,48 +105,23 @@ def parse_class(name: str):
     return plante, etat, maladie
 
 
-def short(name: str) -> str:
+def short(name: str):
     return name.replace("___", " - ").replace("_", " ")
 
 
 # ============================================================
-# 4. ROUTE HEALTH
+# 5. FONCTION COMMUNE DE PREDICTION
 # ============================================================
 
-@app.get("/api/health")
-def health():
-    return {
-        "status": "ok",
-        "classes": len(class_names),
-        "device": "CPU",
-        "model": "loaded"
-    }
+def predict_image(img: Image.Image):
 
-
-# ============================================================
-# 5. PREDICTION DES MALADIES
-# ============================================================
-
-@app.post("/api/predict")
-def predict(file: UploadFile = File(...)):
-
-    try:
-        img = Image.open(
-            io.BytesIO(file.file.read())
-        ).convert("RGB")
-
-    except (UnidentifiedImageError, OSError):
-        raise HTTPException(
-            status_code=400,
-            detail="Fichier image invalide (JPG ou PNG attendu)."
-        )
+    img = img.convert("RGB")
 
     x = np.array(
         img.resize(IMG_SIZE),
         dtype="float32"
     )[None]
 
-    # Prédiction
     probs = model.predict(x, verbose=0)[0]
 
     top = np.argsort(probs)[::-1][:3]
@@ -170,7 +150,44 @@ def predict(file: UploadFile = File(...)):
 
 
 # ============================================================
-# 6. CHATBOT GROQ
+# 6. ROUTE HEALTH
+# ============================================================
+
+@app.get("/api/health")
+def health():
+
+    return {
+        "status": "ok",
+        "classes": len(class_names),
+        "device": "CPU",
+        "model": "loaded"
+    }
+
+
+# ============================================================
+# 7. ROUTE PREDICTION FASTAPI
+# ============================================================
+
+@app.post("/api/predict")
+def predict(file: UploadFile = File(...)):
+
+    try:
+        img = Image.open(
+            io.BytesIO(file.file.read())
+        ).convert("RGB")
+
+        return predict_image(img)
+
+    except (UnidentifiedImageError, OSError):
+
+        raise HTTPException(
+            status_code=400,
+            detail="Fichier image invalide (JPG ou PNG attendu)."
+        )
+
+
+# ============================================================
+# 8. MODELES DU CHATBOT
 # ============================================================
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -200,6 +217,10 @@ class ChatRequest(BaseModel):
     diagnostic: Optional[Diagnostic] = None
 
 
+# ============================================================
+# 9. PROMPT DU CHATBOT
+# ============================================================
+
 SYSTEM_BASE = (
     "Tu es un assistant spécialisé en santé des plantes, intégré "
     "à une application qui analyse des photos de feuilles avec un "
@@ -216,7 +237,7 @@ SYSTEM_BASE = (
 )
 
 
-def build_system_prompt(d: Optional[Diagnostic]) -> str:
+def build_system_prompt(d: Optional[Diagnostic]):
 
     if d is None:
         return (
@@ -257,6 +278,10 @@ def build_system_prompt(d: Optional[Diagnostic]) -> str:
 
     return SYSTEM_BASE + "\n\n" + contexte
 
+
+# ============================================================
+# 10. ROUTE CHAT GROQ
+# ============================================================
 
 @app.post("/api/chat")
 def chat(req: ChatRequest):
@@ -303,7 +328,7 @@ def chat(req: ChatRequest):
         if r.status_code != 200:
 
             print(
-                "ERREUR GROQ :",
+                "ERREUR GROQ:",
                 r.status_code,
                 r.text[:1000],
                 flush=True
@@ -331,7 +356,7 @@ def chat(req: ChatRequest):
 
     except httpx.HTTPError as e:
 
-        print("ERREUR HTTP :", repr(e), flush=True)
+        print("ERREUR HTTP:", repr(e), flush=True)
 
         raise HTTPException(
             status_code=502,
@@ -340,7 +365,7 @@ def chat(req: ChatRequest):
 
     except (KeyError, IndexError, ValueError) as e:
 
-        print("ERREUR REPONSE :", repr(e), flush=True)
+        print("ERREUR REPONSE:", repr(e), flush=True)
 
         raise HTTPException(
             status_code=502,
@@ -349,7 +374,28 @@ def chat(req: ChatRequest):
 
 
 # ============================================================
-# 7. INTERFACE GRADIO
+# 11. GRADIO : FONCTION ZERO GPU
+# ============================================================
+
+# Cette fonction est un véritable événement Gradio.
+# Elle utilise TensorFlow sur CPU, même si ZeroGPU alloue un GPU.
+
+@spaces.GPU(duration=30)
+def gradio_predict(image):
+
+    if image is None:
+        return {"error": "Veuillez sélectionner une image."}
+
+    try:
+        return predict_image(image)
+
+    except Exception as e:
+        print("ERREUR PREDICTION GRADIO:", repr(e), flush=True)
+        return {"error": "Impossible d'analyser cette image."}
+
+
+# ============================================================
+# 12. INTERFACE GRADIO
 # ============================================================
 
 with gr.Blocks(
@@ -358,19 +404,45 @@ with gr.Blocks(
 
     gr.Markdown(
         """
-        # 🌱 Plant Disease Detection API
+        # 🌱 Plant Disease Detection
 
-        API de détection des maladies des plantes.
+        Application de détection des maladies des plantes.
 
-        - `/api/health` : état de l'API
-        - `/api/predict` : analyse d'une image
-        - `/api/chat` : assistant intelligent
-        - `/docs` : documentation FastAPI
+        Cette interface permet de tester le modèle.
+        
+        - API : `/api/health`
+        - Prédiction : `/api/predict`
+        - Chatbot : `/api/chat`
+        - Documentation : `/docs`
         """
     )
 
+    gr.Markdown("## Tester le modèle")
 
-# Monter Gradio sur FastAPI
+    image_input = gr.Image(
+        type="pil",
+        label="Importer une image de feuille"
+    )
+
+    predict_button = gr.Button(
+        "Analyser l'image"
+    )
+
+    prediction_output = gr.JSON(
+        label="Résultat du diagnostic"
+    )
+
+    predict_button.click(
+        fn=gradio_predict,
+        inputs=image_input,
+        outputs=prediction_output
+    )
+
+
+# ============================================================
+# 13. MONTER GRADIO SUR FASTAPI
+# ============================================================
+
 app = gr.mount_gradio_app(
     app,
     demo,
@@ -380,7 +452,7 @@ app = gr.mount_gradio_app(
 
 
 # ============================================================
-# 8. DÉMARRAGE DU SERVEUR
+# 14. DEMARRAGE DU SERVEUR
 # ============================================================
 
 if __name__ == "__main__":
