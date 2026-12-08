@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field
 import gradio as gr
 import uvicorn
 
+os.environ.setdefault("GRADIO_SSR_MODE", "false") 
+
 BASE = Path(__file__).parent
 load_dotenv(BASE / ".env")
 IMG_SIZE = (224, 224)
@@ -211,7 +213,8 @@ def chat(req: ChatRequest):
 with gr.Blocks(title="API maladies des plantes") as demo:
     gr.Markdown("API en ligne : /api/health, /api/predict, /api/chat")
 
-app = gr.mount_gradio_app(app, demo, path="/")
+app = gr.mount_gradio_app(app, demo, path="/", ssr_mode=False)
+print("PORT:", os.getenv("PORT"), "| GRADIO_SERVER_PORT:", os.getenv("GRADIO_SERVER_PORT"), "| SSR:", os.getenv("GRADIO_SSR_MODE"), flush=True)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 7860)))
