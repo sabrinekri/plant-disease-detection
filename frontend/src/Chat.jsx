@@ -1,15 +1,24 @@
+
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+
+// Backend Hugging Face
+const API = (
+  import.meta.env.VITE_API_URL ||
+  "https://sabrinekk-plant-api.hf.space"
+).replace(/\/$/, "");
 
 const SUGGESTIONS_MALADE = [
   "Comment traiter cette maladie ?",
   "Est-ce contagieux pour mes autres plantes ?",
   "Comment éviter qu'elle revienne ?",
 ];
+
 const SUGGESTIONS_SAINE = [
   "Comment garder cette plante en bonne santé ?",
   "Quelles maladies la menacent le plus ?",
 ];
+
 const SUGGESTIONS_GENERAL = [
   "Comment reconnaître le mildiou ?",
   "Quelle photo donne le meilleur diagnostic ?",
@@ -20,6 +29,7 @@ export default function Chat({ diagnostic }) {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+
   const listRef = useRef(null);
   const convId = useRef(0);
 
@@ -27,8 +37,9 @@ export default function Chat({ diagnostic }) {
   const diagKey = diagnostic
     ? `${diagnostic.plante}|${diagnostic.maladie}|${diagnostic.confiance}`
     : "";
+
   const newConversation = () => {
-    convId.current += 1; // invalide toute réponse encore en attente
+    convId.current += 1;
     setMessages([]);
     setError(null);
     setLoading(false);
@@ -48,39 +59,63 @@ export default function Chat({ diagnostic }) {
   const send = async (text) => {
     const content = text.trim();
     if (!content || loading) return;
+
     const next = [...messages, { role: "user", content }];
+
     setMessages(next);
     setInput("");
     setLoading(true);
     setError(null);
+
     const id = convId.current;
 
     try {
       const res = await fetch(`${API}/api/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: next, diagnostic }),
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messages: next,
+          diagnostic,
+        }),
       });
+
       if (!res.ok) {
         const j = await res.json().catch(() => ({}));
+
         throw new Error(
-          typeof j.detail === "string" ? j.detail : `Erreur serveur (${res.status}).`
+          typeof j.detail === "string"
+            ? j.detail
+            : `Erreur serveur (${res.status}).`
         );
       }
-      const { reply } = await res.json();
+
+      const data = await res.json();
+
       if (id === convId.current) {
-        setMessages((m) => [...m, { role: "assistant", content: reply }]);
+        setMessages((m) => [
+          ...m,
+          {
+            role: "assistant",
+            content: data.reply || "Aucune réponse reçue.",
+          },
+        ]);
       }
     } catch (e) {
+      console.error("Erreur chatbot :", e);
+
       if (id === convId.current) {
         setError(
           e instanceof TypeError
-            ? "Le serveur ne répond pas. Vérifiez que le backend tourne sur le port 8000."
+            ? "Impossible de contacter le backend Hugging Face. Vérifiez que le Space est actif et que le CORS est configuré."
             : e.message
         );
       }
     } finally {
-      if (id === convId.current) setLoading(false);
+      if (id === convId.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -107,10 +142,17 @@ export default function Chat({ diagnostic }) {
           <span className="orb orb-sm" aria-hidden="true" />
           <div>
             <strong>Assistant</strong>
-            <span>{sujet ? `Diagnostic : ${sujet}` : "Questions générales"}</span>
+            <span>
+              {sujet ? `Diagnostic : ${sujet}` : "Questions générales"}
+            </span>
           </div>
         </div>
-        <button className="btn btn-ghost btn-sm" onClick={newConversation} disabled={empty && !error}>
+
+        <button
+          className="btn btn-ghost btn-sm"
+          onClick={newConversation}
+          disabled={empty && !error}
+        >
           + Nouvelle conversation
         </button>
       </div>
@@ -120,21 +162,41 @@ export default function Chat({ diagnostic }) {
           {empty ? (
             <div className="chat-empty">
               <span className="orb" aria-hidden="true" />
-              <h2>Bonjour, que voulez-vous savoir sur votre plante ?</h2>
+
+              <h2>
+                Bonjour, que voulez-vous savoir sur votre plante ?
+              </h2>
+
               <p>
                 {sujet
                   ? `L'assistant connaît le résultat de l'analyse (${sujet}).`
                   : "Posez une question générale, ou analysez une feuille pour un conseil personnalisé."}
               </p>
+
               {!diagnostic && (
-                <Link className="btn btn-ghost btn-sm" to="/analyse">Analyser une feuille</Link>
+                <Link className="btn btn-ghost btn-sm" to="/analyse">
+                  Analyser une feuille
+                </Link>
               )}
+
               <div className="cards">
                 {suggestions.map((s) => (
-                  <button key={s} className="card-sugg" onClick={() => send(s)} disabled={loading}>
+                  <button
+                    key={s}
+                    className="card-sugg"
+                    onClick={() => send(s)}
+                    disabled={loading}
+                  >
                     <span>{s}</span>
                     <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                      <path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <path
+                        d="M5 12h14M13 6l6 6-6 6"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
                     </svg>
                   </button>
                 ))}
@@ -147,10 +209,20 @@ export default function Chat({ diagnostic }) {
                   {m.content}
                 </div>
               ))}
-              {loading && <div className="msg msg-assistant msg-typing">Grok rédige une réponse…</div>}
+
+              {loading && (
+                <div className="msg msg-assistant msg-typing">
+                  Grok rédige une réponse…
+                </div>
+              )}
             </>
           )}
-          {error && <div className="notice notice-error">{error}</div>}
+
+          {error && (
+            <div className="notice notice-error">
+              {error}
+            </div>
+          )}
         </div>
       </div>
 
@@ -169,9 +241,22 @@ export default function Chat({ diagnostic }) {
             maxLength={4000}
             aria-label="Votre question"
           />
-          <button className="send" type="submit" disabled={loading || !input.trim()} aria-label="Envoyer">
+
+          <button
+            className="send"
+            type="submit"
+            disabled={loading || !input.trim()}
+            aria-label="Envoyer"
+          >
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-              <path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+              <path
+                d="M12 19V5M5 12l7-7 7 7"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
             </svg>
           </button>
         </form>
