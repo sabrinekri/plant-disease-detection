@@ -1,34 +1,77 @@
+
 import io
 import json
 import os
 from pathlib import Path
 from typing import Literal, Optional
 
+# Configuration avant le chargement de TensorFlow
+os.environ.setdefault("GRADIO_SSR_MODE", "false")
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+
 import httpx
 import numpy as np
 import tensorflow as tf
+import gradio as gr
+import uvicorn
+
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field
-import gradio as gr
-import uvicorn
 
-os.environ.setdefault("GRADIO_SSR_MODE", "false") 
 
-BASE = Path(__file__).parent
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+BASE = Path(__file__).resolve().parent
+
 load_dotenv(BASE / ".env")
+
 IMG_SIZE = (224, 224)
-SEUIL = 0.70  # en dessous, on demande une autre photo
+SEUIL = 0.70
 
-model = tf.keras.models.load_model(BASE / "final_model.keras")
-class_names = json.loads((BASE / "class_names.json").read_text())
+PORT = int(
+    os.getenv("PORT")
+    or os.getenv("GRADIO_SERVER_PORT")
+    or "7860"
+)
 
-app = FastAPI(title="API maladies des plantes")
-ORIGINS = [o.strip() for o in os.getenv(
-    "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
-).split(",")]
+print("Chargement du modèle TensorFlow...", flush=True)
+
+# Charger le modèle uniquement pour la prédiction
+model = tf.keras.models.load_model(
+    BASE / "final_model.keras",
+    compile=False
+)
+
+class_names = json.loads(
+    (BASE / "class_names.json").read_text(encoding="utf-8")
+)
+
+print(f"Modèle chargé : {len(class_names)} classes", flush=True)
+
+
+# ============================================================
+# 2. APPLICATION FASTAPI
+# ============================================================
+
+app = FastAPI(
+    title="Plant Disease Detection API",
+    description="API de détection des maladies des plantes",
+    version="1.0.0"
+)
+
+ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if o.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
@@ -38,11 +81,22 @@ app.add_middleware(
 )
 
 
+# ============================================================
+# 3. FONCTIONS UTILITAIRES
+# ============================================================
+
 def parse_class(name: str):
     plante, maladie = name.split("___")
+
     plante = plante.replace("_", " ").strip()
     maladie = maladie.replace("_", " ").strip()
-    etat = "Saine" if maladie.lower() == "healthy" else "Malade"
+
+    etat = (
+        "Saine"
+        if maladie.lower() == "healthy"
+        else "Malade"
+    )
+
     return plante, etat, maladie
 
 
@@ -50,23 +104,52 @@ def short(name: str) -> str:
     return name.replace("___", " - ").replace("_", " ")
 
 
+# ============================================================
+# 4. ROUTE HEALTH
+# ============================================================
+
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "classes": len(class_names)}
+    return {
+        "status": "ok",
+        "classes": len(class_names),
+        "device": "CPU",
+        "model": "loaded"
+    }
 
+
+# ============================================================
+# 5. PREDICTION DES MALADIES
+# ============================================================
 
 @app.post("/api/predict")
 def predict(file: UploadFile = File(...)):
-    try:
-        img = Image.open(io.BytesIO(file.file.read())).convert("RGB")
-    except (UnidentifiedImageError, OSError):
-        raise HTTPException(status_code=400, detail="Fichier image invalide (JPG ou PNG attendu).")
 
-    x = np.array(img.resize(IMG_SIZE), dtype="float32")[None]  # pixels dans [0, 255]
+    try:
+        img = Image.open(
+            io.BytesIO(file.file.read())
+        ).convert("RGB")
+
+    except (UnidentifiedImageError, OSError):
+        raise HTTPException(
+            status_code=400,
+            detail="Fichier image invalide (JPG ou PNG attendu)."
+        )
+
+    x = np.array(
+        img.resize(IMG_SIZE),
+        dtype="float32"
+    )[None]
+
+    # Prédiction
     probs = model.predict(x, verbose=0)[0]
+
     top = np.argsort(probs)[::-1][:3]
 
-    plante, etat, maladie = parse_class(class_names[top[0]])
+    plante, etat, maladie = parse_class(
+        class_names[top[0]]
+    )
+
     confiance = float(probs[top[0]])
 
     return {
@@ -76,13 +159,20 @@ def predict(file: UploadFile = File(...)):
         "confiance": confiance,
         "fiable": confiance >= SEUIL,
         "seuil": SEUIL,
-        "top3": [{"label": short(class_names[i]), "prob": float(probs[i])} for i in top],
+        "top3": [
+            {
+                "label": short(class_names[i]),
+                "prob": float(probs[i])
+            }
+            for i in top
+        ]
     }
 
 
-# ---------------------------------------------------------------------------
-# Chatbot (API xAI / Grok)
-# ---------------------------------------------------------------------------
+# ============================================================
+# 6. CHATBOT GROQ
+# ============================================================
+
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 
@@ -111,42 +201,72 @@ class ChatRequest(BaseModel):
 
 
 SYSTEM_BASE = (
-    "Tu es un assistant spécialisé en santé des plantes, intégré à une application qui "
-    "analyse des photos de feuilles avec un modèle de classification (MobileNetV2, 38 classes, "
-    "PlantVillage et PlantDoc). Réponds dans la langue de l'utilisateur, de façon claire et "
-    "concrète : symptômes à vérifier, causes, traitements (biologiques d'abord, puis "
-    "chimiques si nécessaire), prévention. Écris en texte simple : pas de titres markdown, "
-    "pas de tableaux, des phrases courtes et des tirets pour les listes. Reste dans le "
-    "domaine des plantes, du jardinage et de l'agriculture. Rappelle que le diagnostic de "
-    "l'application est indicatif et qu'en cas de doute ou de forte infestation, il faut "
-    "consulter un expert ou un service agricole."
+    "Tu es un assistant spécialisé en santé des plantes, intégré "
+    "à une application qui analyse des photos de feuilles avec un "
+    "modèle de classification MobileNetV2, 38 classes, PlantVillage "
+    "et PlantDoc. Réponds dans la langue de l'utilisateur, de façon "
+    "claire et concrète : symptômes à vérifier, causes, traitements "
+    "biologiques d'abord, puis chimiques si nécessaire, prévention. "
+    "Écris en texte simple : pas de titres markdown, pas de tableaux, "
+    "des phrases courtes et des tirets pour les listes. Reste dans le "
+    "domaine des plantes, du jardinage et de l'agriculture. Rappelle "
+    "que le diagnostic de l'application est indicatif et qu'en cas "
+    "de doute ou de forte infestation, il faut consulter un expert "
+    "ou un service agricole."
 )
 
 
 def build_system_prompt(d: Optional[Diagnostic]) -> str:
+
     if d is None:
-        return SYSTEM_BASE + "\n\nAucune photo n'a encore été analysée : réponds aux questions générales."
+        return (
+            SYSTEM_BASE
+            + "\n\nAucune photo n'a encore été analysée : "
+            "réponds aux questions générales."
+        )
+
     lignes = [
         f"- Plante : {d.plante}",
         f"- État : {d.etat}",
-        f"- Maladie prédite : {d.maladie if d.etat == 'Malade' else 'aucune (feuille saine)'}",
-        f"- Confiance du modèle : {d.confiance:.0%}",
+        f"- Maladie prédite : "
+        f"{d.maladie if d.etat == 'Malade' else 'aucune (feuille saine)'}",
+        f"- Confiance du modèle : {d.confiance:.0%}"
     ]
+
     if d.top3:
-        lignes.append("- Top 3 : " + " ; ".join(f"{t.label} ({t.prob:.0%})" for t in d.top3))
-    contexte = "Résultat de l'analyse de la photo de l'utilisateur :\n" + "\n".join(lignes)
+        lignes.append(
+            "- Top 3 : "
+            + " ; ".join(
+                f"{t.label} ({t.prob:.0%})"
+                for t in d.top3
+            )
+        )
+
+    contexte = (
+        "Résultat de l'analyse de la photo de l'utilisateur :\n"
+        + "\n".join(lignes)
+    )
+
     if not d.fiable:
         contexte += (
-            "\nLa confiance est inférieure au seuil : l'identification est incertaine. "
-            "Dis-le clairement, évite d'affirmer la maladie et conseille de reprendre la photo."
+            "\nLa confiance est inférieure au seuil : "
+            "l'identification est incertaine. "
+            "Dis-le clairement, évite d'affirmer la maladie "
+            "et conseille de reprendre la photo."
         )
+
     return SYSTEM_BASE + "\n\n" + contexte
 
 
 @app.post("/api/chat")
 def chat(req: ChatRequest):
+
     api_key = os.getenv("GROQ_API_KEY")
-    model_name = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+
+    model_name = os.getenv(
+        "GROQ_MODEL",
+        "llama-3.3-70b-versatile"
+    ).strip()
 
     if not api_key:
         raise HTTPException(
@@ -162,10 +282,14 @@ def chat(req: ChatRequest):
                 "role": "system",
                 "content": build_system_prompt(req.diagnostic)
             }
-        ] + [m.model_dump() for m in req.messages],
+        ] + [
+            m.model_dump()
+            for m in req.messages
+        ]
     }
 
     try:
+
         r = httpx.post(
             GROQ_URL,
             json=payload,
@@ -177,44 +301,99 @@ def chat(req: ChatRequest):
         )
 
         if r.status_code != 200:
-            print("ERREUR GROQ :", r.status_code)
-            print("DETAIL GROQ :", r.text)
+
+            print(
+                "ERREUR GROQ :",
+                r.status_code,
+                r.text[:1000],
+                flush=True
+            )
 
             raise HTTPException(
                 status_code=502,
-                detail=f"Groq ({r.status_code}) : {r.text[:1000]}"
+                detail=f"Erreur Groq ({r.status_code})."
             )
 
         data = r.json()
+
         reply = data["choices"][0]["message"]["content"]
 
-        return {"reply": (reply or "").strip()}
+        return {
+            "reply": (reply or "").strip()
+        }
 
     except httpx.TimeoutException:
+
         raise HTTPException(
             status_code=504,
             detail="Groq met trop de temps à répondre."
         )
 
     except httpx.HTTPError as e:
-        print("ERREUR HTTP :", repr(e))
+
+        print("ERREUR HTTP :", repr(e), flush=True)
+
         raise HTTPException(
             status_code=502,
             detail="Erreur de communication avec Groq."
         )
 
     except (KeyError, IndexError, ValueError) as e:
-        print("ERREUR REPONSE :", repr(e))
+
+        print("ERREUR REPONSE :", repr(e), flush=True)
+
         raise HTTPException(
             status_code=502,
             detail="Réponse inattendue de Groq."
         )
 
-with gr.Blocks(title="API maladies des plantes") as demo:
-    gr.Markdown("API en ligne : /api/health, /api/predict, /api/chat")
 
-app = gr.mount_gradio_app(app, demo, path="/", ssr_mode=False)
-print("PORT:", os.getenv("PORT"), "| GRADIO_SERVER_PORT:", os.getenv("GRADIO_SERVER_PORT"), "| SSR:", os.getenv("GRADIO_SSR_MODE"), flush=True)
+# ============================================================
+# 7. INTERFACE GRADIO
+# ============================================================
+
+with gr.Blocks(
+    title="Plant Disease Detection"
+) as demo:
+
+    gr.Markdown(
+        """
+        # 🌱 Plant Disease Detection API
+
+        API de détection des maladies des plantes.
+
+        - `/api/health` : état de l'API
+        - `/api/predict` : analyse d'une image
+        - `/api/chat` : assistant intelligent
+        - `/docs` : documentation FastAPI
+        """
+    )
+
+
+# Monter Gradio sur FastAPI
+app = gr.mount_gradio_app(
+    app,
+    demo,
+    path="/",
+    ssr_mode=False
+)
+
+
+# ============================================================
+# 8. DÉMARRAGE DU SERVEUR
+# ============================================================
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 7860)))
+
+    print(
+        f"Plant Disease API starting on port {PORT}",
+        flush=True
+    )
+
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=PORT,
+        log_level="info",
+        access_log=True
+    )
